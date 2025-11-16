@@ -122,7 +122,9 @@ KEEP_FILE=\"${keepf}\"
 }
 
 main() {
-  case "$1" in
+  local subcmd="${1:-}"
+      
+  case "$subcmd" in
     ""|-h|--help)
       usage ;;
     series)
