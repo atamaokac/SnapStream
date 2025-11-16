@@ -1,0 +1,6 @@
+[Unit]
+Description=SnapStream snapshot (home)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/snapstream snapshot --series home

@@ -1,0 +1,388 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# SnapStream - snapstream-send
+
+TOP_MNT="${TOP_MNT:-/mnt/btrfs}"
+SNAP_ROOT="${SNAP_ROOT:-@snapshots}"
+
+STATE_DIR="${STATE_DIR:-/usr/local/var/lib/snapstream/state}"
+
+SERIES_DEFAULT="${SERIES_DEFAULT:-opt}"
+SERIES_LIST="${SERIES_LIST:-opt}"
+
+BACKUP_MNT_DEFAULT="${BACKUP_MNT_DEFAULT:-/backup}"
+RECV_ROOT_DEFAULT="${RECV_ROOT_DEFAULT:-snapstream}"
+
+REMOTE_RECV_DIR_DEFAULT="${REMOTE_RECV_DIR_DEFAULT:-/backup/snapstream}"
+
+USE_ZSTD="${USE_ZSTD:-1}"
+ZSTD_LEVEL="${ZSTD_LEVEL:-3}"
+USE_PV="${USE_PV:-0}"
+PV_RATE="${PV_RATE:-60m}"
+
+BACKUP_ID_DEFAULT="${BACKUP_ID_DEFAULT:-remote}"
+
+CONFIG_DIR="/usr/local/etc/snapstream/config"
+
+log(){ printf '%s [snapstream-send] %s\n' "$(date +'%F %T')" "$*"; }
+run(){ if [ "${DRY_RUN:-0}" = "1" ]; then echo "DRY: $*"; else eval "$@"; fi; }
+need_cmd(){ command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 1; }; }
+load_conf_if_exists(){ [ -f "$1" ] && . "$1"; }
+
+usage() {
+  cat <<EOF
+snapstream send - send Btrfs snapshots incrementally to backup
+
+Usage:
+  snapstream send [options]
+
+Options:
+  --series NAME           Snapshot series (default: \$SERIES or SERIES_DEFAULT)
+  --backup-id ID          Logical backup id (usb1, nas1, ...)
+  --backup-mnt PATH       Local backup mount (for local backups)
+  --recv-root NAME        Subdir under backup mount (default: snapstream)
+  --remote-host HOST      SSH host (e.g. user@nas)
+  --remote-recv-dir DIR   Remote recv root (default: /backup/snapstream)
+  --dry-run               Show commands, do not execute
+  -h, --help              Show this help
+
+Environment:
+  DRY_RUN=1               Dry-run mode (no actual send/receive)
+EOF
+  exit 0
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --series)
+        SERIES="$2"; shift 2 ;;
+      --backup-id)
+        BACKUP_ID="$2"; shift 2 ;;
+      --backup-mnt)
+        BACKUP_MNT="$2"; shift 2 ;;
+      --recv-root)
+        RECV_ROOT="$2"; shift 2 ;;
+      --remote-host)
+        REMOTE_SSH_HOST="$2"; shift 2 ;;
+      --remote-recv-dir)
+        REMOTE_RECV_DIR="$2"; shift 2 ;;
+      --dry-run)
+        DRY_RUN=1; shift ;;
+      -h|--help)
+        usage ;;
+      *)
+        echo "Unknown argument: $1" >&2
+        usage ;;
+    esac
+  done
+}
+
+auto_backup_id_if_needed() {
+  if [ -n "${BACKUP_ID:-}" ]; then
+    return 0
+  fi
+
+  if [ -n "${REMOTE_SSH_HOST:-}" ]; then
+    BACKUP_ID="$BACKUP_ID_DEFAULT"
+    return 0
+  fi
+
+  local mnt="${BACKUP_MNT:-$BACKUP_MNT_DEFAULT}"
+  local fs_uuid
+  fs_uuid="$(btrfs filesystem show -f "$mnt" 2>/dev/null | awk '/uuid:/{print $2; exit}')"
+  if [ -n "$fs_uuid" ]; then
+    BACKUP_ID="$fs_uuid"
+  else
+    BACKUP_ID="default"
+  fi
+}
+
+subvol_meta_local() {
+  local p="$1" n="${1##*/}" out ct uuid ct_epoch
+  out="$(btrfs subvolume show "$p" 2>/dev/null || true)"
+  uuid="$(awk -F': *' '/^UUID:/{print $2; exit}' <<<"$out")"
+  ct="$(awk -F': *' '/^Creation time:/{print $2; exit}' <<<"$out")"
+  if [ -n "$ct" ]; then
+    ct_epoch="$(date -d "$ct" +%s 2>/dev/null || stat -c %Y "$p")"
+  else
+    ct_epoch="$(stat -c %Y "$p")"
+  fi
+  printf "%s\t%s\t%s\t%s\n" "$ct_epoch" "$uuid" "$n" "$p"
+}
+
+collect_local_snaps() {
+  local dir="$1"
+  EPOCHS=(); UUIDS=(); NAMES=(); PATHS=()
+  mapfile -t lines < <(
+    for d in "$dir"/*; do
+      [ -d "$d" ] || continue
+      subvol_meta_local "$d"
+    done | sort -n
+  )
+  local ln
+  for ln in "${lines[@]}"; do
+    IFS=$'\t' read -r e u n p <<<"$ln"
+    EPOCHS+=("$e"); UUIDS+=("$u"); NAMES+=("$n"); PATHS+=("$p")
+  done
+}
+
+declare -A R_UUID=() R_RUUID=()
+
+collect_remote_uuid_sets_local() {
+  local dir="$1"
+  R_UUID=(); R_RUUID=()
+  local out u ru
+  for d in "$dir"/*; do
+    [ -d "$d" ] || continue
+    out="$(btrfs subvolume show "$d" 2>/dev/null || true)"
+    u="$(awk -F': *' '/^UUID:/{print $2; exit}' <<<"$out")"
+    ru="$(awk -F': *' '/^Received UUID:/{print $2; exit}' <<<"$out")"
+    [ -n "$u" ]  && R_UUID["$u"]=1
+    [ -n "$ru" ] && R_RUUID["$ru"]=1
+  done
+}
+
+collect_remote_uuid_sets_ssh() {
+  local dir="$1"
+  R_UUID=(); R_RUUID=()
+  local tmpf
+  tmpf="$(mktemp)"
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    echo "DRY: ssh ${REMOTE_SSH_HOST} to collect subvolume UUID sets from '$dir'"
+    rm -f "$tmpf"
+    return
+  fi
+  ssh ${SSH_OPTS:-} "$REMOTE_SSH_HOST" \
+    "for d in '$dir'/*; do [ -d \"\$d\" ] || continue; btrfs subvolume show \"\$d\"; echo '---'; done" \
+    > "$tmpf" || true
+
+  awk -v RS="---" '
+    /UUID:/ {
+      u=""; ru="";
+      while ((getline line) > 0) {
+        if (line ~ /^UUID:/)          { split(line,a,": *"); u=a[2]; }
+        if (line ~ /^Received UUID:/) { split(line,a,": *"); ru=a[2]; }
+      }
+      if (u  != "") printf "U\t%s\n", u;
+      if (ru != "") printf "R\t%s\n", ru;
+    }
+  ' "$tmpf" | while read -r t v; do
+    if [ "$t" = "U" ]; then
+      R_UUID["$v"]=1
+    else
+      R_RUUID["$v"]=1
+    fi
+  done
+
+  rm -f "$tmpf"
+}
+
+remote_has_uuid() {
+  local u="$1"
+  if [[ -n "${R_UUID[$u]+x}" || -n "${R_RUUID[$u]+x}" ]]; then
+    return 0
+  else
+    return 1
+  fi
+}
+
+find_latest_common_parent() {
+  local i
+  for ((i=${#UUIDS[@]}-1; i>=0; i--)); do
+    if remote_has_uuid "${UUIDS[$i]}"; then
+      COMMON_PARENT_NAME="${NAMES[$i]}"
+      COMMON_PARENT_INDEX="$i"
+      return 0
+    fi
+  done
+  COMMON_PARENT_NAME=""
+  COMMON_PARENT_INDEX=-1
+  return 1
+}
+
+build_send_queue() {
+  TO_SEND=()
+  local i
+  for ((i=0;i<${#UUIDS[@]};i++)); do
+    if remote_has_uuid "${UUIDS[$i]}"; then
+      continue
+    fi
+    if (( COMMON_PARENT_INDEX >= 0 )); then
+      if (( i <= COMMON_PARENT_INDEX )); then
+        continue
+      fi
+    fi
+    TO_SEND+=("${NAMES[$i]}")
+  done
+}
+
+remote_dir_mk() {
+  local dir="$1"
+  if [ -n "${REMOTE_SSH_HOST:-}" ]; then
+    run "ssh ${SSH_OPTS:-} '$REMOTE_SSH_HOST' 'mkdir -p \"$dir\"'"
+  else
+    run "mkdir -p '$dir'"
+  fi
+}
+
+send_with_pipe() {
+  local parent="$1" src="$2" rdir="$3"
+  local send_cmd="btrfs send"
+  if [ -n "$parent" ]; then
+    send_cmd="$send_cmd -p '$parent' '$src'"
+  else
+    send_cmd="$send_cmd '$src'"
+  fi
+
+  if [ -n "${REMOTE_SSH_HOST:-}" ]; then
+    if [ "$USE_ZSTD" = "1" ] && [ "$USE_PV" = "1" ]; then
+      run "$send_cmd | zstd -$ZSTD_LEVEL | pv -q -L $PV_RATE | ssh ${SSH_OPTS:-} '$REMOTE_SSH_HOST' \"unzstd | btrfs receive ${RECEIVE_OPTS:- -C} '$rdir'\""
+    elif [ "$USE_ZSTD" = "1" ]; then
+      run "$send_cmd | zstd -$ZSTD_LEVEL | ssh ${SSH_OPTS:-} '$REMOTE_SSH_HOST' \"unzstd | btrfs receive ${RECEIVE_OPTS:- -C} '$rdir'\""
+    elif [ "$USE_PV" = "1" ]; then
+      run "$send_cmd | pv -q -L $PV_RATE | ssh ${SSH_OPTS:-} '$REMOTE_SSH_HOST' \"btrfs receive ${RECEIVE_OPTS:- -C} '$rdir'\""
+    else
+      run "$send_cmd | ssh ${SSH_OPTS:-} '$REMOTE_SSH_HOST' \"btrfs receive ${RECEIVE_OPTS:- -C} '$rdir'\""
+    fi
+  else
+    if [ "$USE_PV" = "1" ]; then
+      run "$send_cmd | pv -q -L $PV_RATE | btrfs receive ${RECEIVE_OPTS:- -C} '$rdir'"
+    else
+      run "$send_cmd | btrfs receive ${RECEIVE_OPTS:- -C} '$rdir'"
+    fi
+  fi
+}
+
+main() {
+  need_cmd btrfs
+  [ -n "${REMOTE_SSH_HOST:-}" ] && need_cmd ssh
+  [ "$USE_ZSTD" = "1" ] && need_cmd zstd
+  [ "$USE_PV"   = "1" ] && need_cmd pv
+
+  load_conf_if_exists "$CONFIG_DIR/snapstream.conf"
+  load_conf_if_exists "$CONFIG_DIR/send.conf"
+
+  parse_args "$@"
+
+  if [ -z "${SERIES:-}" ]; then
+    if [ -n "${SERIES_DEFAULT:-}" ]; then
+      SERIES="$SERIES_DEFAULT"
+    else
+      SERIES="${SERIES_LIST%% *}"
+    fi
+  fi
+
+  load_conf_if_exists "$CONFIG_DIR/series-${SERIES}.conf"
+
+  BACKUP_MNT="${BACKUP_MNT:-$BACKUP_MNT_DEFAULT}"
+  RECV_ROOT="${RECV_ROOT:-$RECV_ROOT_DEFAULT}"
+  REMOTE_RECV_DIR="${REMOTE_RECV_DIR:-$REMOTE_RECV_DIR_DEFAULT}"
+
+  auto_backup_id_if_needed
+  mkdir -p "$STATE_DIR"
+
+  local local_dir recv_dir
+  local_dir="$TOP_MNT/$SNAP_ROOT/$SERIES"
+
+  if [ ! -d "$local_dir" ]; then
+    echo "Series directory not found: $local_dir" >&2
+    exit 1
+  fi
+
+  if [ -n "${REMOTE_SSH_HOST:-}" ]; then
+    recv_dir="$REMOTE_RECV_DIR/$SERIES"
+  else
+    recv_dir="$BACKUP_MNT/$RECV_ROOT/$SERIES"
+  fi
+
+  remote_dir_mk "$recv_dir"
+
+  log "=== snapstream-send start ==="
+  log "Series    : $SERIES"
+  log "Backup ID : $BACKUP_ID"
+  log "Local dir : $local_dir"
+  if [ -n "${REMOTE_SSH_HOST:-}" ]; then
+    log "Remote    : $REMOTE_SSH_HOST:$recv_dir"
+  else
+    log "Remote    : $recv_dir"
+  fi
+
+  collect_local_snaps "$local_dir"
+  if [ "${#UUIDS[@]}" -eq 0 ]; then
+    log "No local snapshots found."
+    exit 0
+  fi
+
+  if [ -n "${REMOTE_SSH_HOST:-}" ]; then
+    collect_remote_uuid_sets_ssh "$recv_dir"
+  else
+    collect_remote_uuid_sets_local "$recv_dir"
+  fi
+
+  COMMON_PARENT_NAME=""
+  COMMON_PARENT_INDEX=-1
+  if find_latest_common_parent; then
+    log "Latest common parent (by UUID/Received UUID): $COMMON_PARENT_NAME"
+  else
+    log "No common parent found: first snapshot(s) will be full-send."
+  fi
+
+  build_send_queue
+
+  if [ "${#TO_SEND[@]}" -eq 0 ]; then
+    log "Nothing to send (all snapshots already present)."
+    exit 0
+  fi
+
+  log "Will send ${#TO_SEND[@]} snapshot(s): ${TO_SEND[*]}"
+
+  local prev_parent_path="" common_parent_path=""
+  if [ -n "$COMMON_PARENT_NAME" ]; then
+    common_parent_path="$local_dir/$COMMON_PARENT_NAME"
+  fi
+  prev_parent_path="$common_parent_path"
+
+  local s_name src_path last_sent="" state_file
+  state_file="$STATE_DIR/${SERIES}.${BACKUP_ID}.last_common"
+
+  for s_name in "${TO_SEND[@]}"; do
+    src_path="$local_dir/$s_name"
+    if [ -n "$prev_parent_path" ] && [ -d "$prev_parent_path" ]; then
+      log "SEND (incremental): parent=$(basename "$prev_parent_path") -> $s_name"
+      send_with_pipe "$prev_parent_path" "$src_path" "$recv_dir"
+    else
+      log "SEND (full): $s_name"
+      send_with_pipe "" "$src_path" "$recv_dir"
+    fi
+
+    if [ "${DRY_RUN:-0}" = "0" ]; then
+      prev_parent_path="$src_path"
+      last_sent="$s_name"
+
+      if [ -n "${REMOTE_SSH_HOST:-}" ]; then
+        collect_remote_uuid_sets_ssh "$recv_dir"
+      else
+        collect_remote_uuid_sets_local "$recv_dir"
+      fi
+    fi
+  done
+
+  if [ "${DRY_RUN:-0}" = "0" ] && [ -n "$last_sent" ]; then
+    local parent_for_state=""
+    if [ -n "$COMMON_PARENT_NAME" ]; then
+      parent_for_state="$COMMON_PARENT_NAME"
+    fi
+    {
+      printf 'PARENT_NAME=%s\n' "${parent_for_state}"
+      printf 'LAST_SENT=%s\n'   "${last_sent}"
+    } > "${state_file}.tmp"
+    mv -f "${state_file}.tmp" "$state_file"
+    log "State written: $state_file"
+  fi
+
+  log "=== snapstream-send done ==="
+}
+
+main "$@"

@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# SnapStream - snapstream-keep-list
+
+TOP_MNT="${TOP_MNT:-/mnt/btrfs}"
+SNAP_ROOT="${SNAP_ROOT:-@snapshots}"
+STATE_DIR="${STATE_DIR:-/usr/local/var/lib/snapstream/state}"
+
+SERIES_DEFAULT="${SERIES_DEFAULT:-opt}"
+SERIES_LIST="${SERIES_LIST:-opt}"
+
+CONFIG_DIR="/usr/local/etc/snapstream/config"
+
+KEEP_FILE_DEFAULT="${KEEP_FILE_DEFAULT:-}"
+
+need_cmd(){ command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 1; }; }
+need_cmd btrfs
+
+load_conf_if_exists(){ [ -f "$1" ] && . "$1"; }
+
+usage() {
+  cat <<EOF
+snapstream keep-list - show keep-protected snapshots for a series
+
+Usage:
+  snapstream keep-list [options]
+
+Options:
+  --series NAME   Target series (default: \$SERIES or SERIES_DEFAULT)
+  --snap-dir DIR  Override snapshot directory
+  -h, --help      Show this help
+
+This command only lists snapshots; it does not modify anything.
+EOF
+  exit 0
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --series)
+        SERIES="$2"; shift 2 ;;
+      --snap-dir)
+        SNAP_DIR="$2"; shift 2 ;;
+      -h|--help)
+        usage ;;
+      *)
+        echo "Unknown argument: $1" >&2
+        usage ;;
+    esac
+  done
+}
+
+subvol_meta() {
+  local p="$1" n="${1##*/}" out ct uuid ct_epoch
+  out="$(btrfs subvolume show "$p" 2>/dev/null || true)"
+  uuid="$(awk -F': *' '/^UUID:/{print $2; exit}' <<<"$out")"
+  ct="$(awk -F': *' '/^Creation time:/{print $2; exit}' <<<"$out")"
+  if [ -n "$ct" ]; then
+    ct_epoch="$(date -d "$ct" +%s 2>/dev/null || stat -c %Y "$p")"
+  else
+    ct_epoch="$(stat -c %Y "$p")"
+  fi
+  printf "%s\t%s\t%s\t%s\n" "$ct_epoch" "$uuid" "$n" "$p"
+}
+
+collect_snaps() {
+  mapfile -t lines < <(
+    for d in "$SNAP_DIR"/*; do
+      [ -d "$d" ] || continue
+      subvol_meta "$d"
+    done | sort -n
+  )
+
+  epochs=()
+  uuids=()
+  names=()
+  paths=()
+  declare -gA IDX_BY_NAME=() IDX_BY_UUID=()
+
+  local ln i=0
+  for ln in "${lines[@]}"; do
+    IFS=$'\t' read -r e u n p <<<"$ln"
+    epochs+=("$e")
+    uuids+=("$u")
+    names+=("$n")
+    paths+=("$p")
+    IDX_BY_NAME["$n"]="$i"
+    IDX_BY_UUID["$u"]="$i"
+    i=$((i+1))
+  done
+}
+
+declare -A MANUAL_NAMES=() MANUAL_UUIDS=()
+
+load_manual_keep() {
+  local kf="${KEEP_FILE:-$KEEP_FILE_DEFAULT}"
+  if [ -z "$kf" ] || [ ! -f "$kf" ]; then
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="$(echo "$line" | xargs || true)"
+    [ -z "$line" ] && continue
+
+    set -- $line
+    if [ $# -eq 1 ]; then
+      MANUAL_NAMES["$1"]=1
+    else
+      case "$1" in
+        name) MANUAL_NAMES["$2"]=1 ;;
+        uuid) MANUAL_UUIDS["$2"]=1 ;;
+        *)    MANUAL_NAMES["$1"]=1 ;;
+      esac
+    fi
+  done < "$kf"
+}
+
+declare -A STATE_KEEP=()
+
+load_state_keep() {
+  local series="$SERIES"
+  local st fname backup_id
+
+  for st in "$STATE_DIR"/"${series}".*.last_common; do
+    [ -f "$st" ] || continue
+    fname="${st##*/}"
+    backup_id="${fname#${series}.}"
+    backup_id="${backup_id%.last_common}"
+
+    unset PARENT_NAME LAST_SENT
+    . "$st" || true
+
+    if [ -n "${PARENT_NAME:-}" ]; then
+      STATE_KEEP["$PARENT_NAME"]+="${backup_id}(parent) "
+    fi
+    if [ -n "${LAST_SENT:-}" ]; then
+      STATE_KEEP["$LAST_SENT"]+="${backup_id}(last) "
+    fi
+  done
+}
+
+main() {
+  parse_args "$@"
+
+  load_conf_if_exists "$CONFIG_DIR/snapstream.conf"
+  load_conf_if_exists "$CONFIG_DIR/retain.conf"
+
+  if [ -z "${SERIES:-}" ]; then
+    if [ -n "${SERIES_DEFAULT:-}" ]; then
+      SERIES="$SERIES_DEFAULT"
+    else
+      SERIES="${SERIES_LIST%% *}"
+    fi
+  fi
+
+  load_conf_if_exists "$CONFIG_DIR/series-${SERIES}.conf"
+
+  if [ -z "${SNAP_DIR:-}" ]; then
+    if [ -n "${SNAP_DIR_LOCAL:-}" ]; then
+      SNAP_DIR="$SNAP_DIR_LOCAL"
+    else
+      SNAP_DIR="$TOP_MNT/$SNAP_ROOT/$SERIES"
+    fi
+  fi
+
+  [ -d "$SNAP_DIR" ] || { echo "SNAP_DIR not found: $SNAP_DIR" >&2; exit 1; }
+
+  load_manual_keep
+  load_state_keep
+  collect_snaps
+
+  local N="${#names[@]}"
+
+  echo "Series   : $SERIES"
+  echo "SNAP_DIR : $SNAP_DIR"
+  echo "STATE_DIR: $STATE_DIR"
+  echo
+
+  local kf="${KEEP_FILE:-$KEEP_FILE_DEFAULT}"
+  echo "== Manual keep entries (KEEP_FILE: ${kf:-<none>}) =="
+  if [ -n "$kf" ] && [ -f "$kf" ]; then
+    while IFS= read -r line; do
+      echo "  $line"
+    done < "$kf"
+  else
+    echo "  (no KEEP_FILE found)"
+  fi
+  echo
+
+  echo "== State-based keep (by BACKUP_ID) =="
+  local st
+  for st in "$STATE_DIR"/"${SERIES}".*.last_common; do
+    [ -f "$st" ] || continue
+    local fname backup_id
+    fname="${st##*/}"
+    backup_id="${fname#${SERIES}.}"
+    backup_id="${backup_id%.last_common}"
+
+    unset PARENT_NAME LAST_SENT
+    . "$st" || true
+
+    echo "  [${backup_id}]"
+    echo "    PARENT_NAME=${PARENT_NAME:-<none>}"
+    echo "    LAST_SENT=${LAST_SENT:-<none>}"
+  done
+  echo
+
+  echo "== Snapshot list with keep reasons =="
+  if [ "$N" -eq 0 ]; then
+    echo "  (no snapshots)"
+    exit 0
+  fi
+
+  printf "  %-19s  %-20s  %-36s  %-5s  %s\n" "CREATED" "NAME" "UUID" "KEEP" "REASONS"
+  echo "  -------------------------------------------------------------------------------"
+
+  local i created keep_flag reasons
+  for ((i=0;i<N;i++)); do
+    created="$(date -d "@${epochs[$i]}" +'%F %T' 2>/dev/null || echo "@${epochs[$i]}")"
+    keep_flag="no"
+    reasons=""
+
+    if [[ -n "${MANUAL_NAMES[${names[$i]}]+x}" ]]; then
+      keep_flag="yes"
+      reasons+="manual(name) "
+    fi
+    if [[ -n "${MANUAL_UUIDS[${uuids[$i]}]+x}" ]]; then
+      keep_flag="yes"
+      reasons+="manual(uuid) "
+    fi
+    if [[ -n "${STATE_KEEP[${names[$i]}]+x}" ]]; then
+      keep_flag="yes"
+      reasons+="state:${STATE_KEEP[${names[$i]}]} "
+    fi
+
+    printf "  %-19s  %-20s  %-36s  %-5s  %s\n" "$created" "${names[$i]}" "${uuids[$i]}" "$keep_flag" "$reasons"
+  done
+}
+
+main "$@"

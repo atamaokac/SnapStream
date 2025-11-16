@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily SnapStream retain (home)
+
+[Timer]
+OnBootSec=40min
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# SnapStream - snapstream-retain
+
+TOP_MNT="${TOP_MNT:-/mnt/btrfs}"
+SNAP_ROOT="${SNAP_ROOT:-@snapshots}"
+STATE_DIR="${STATE_DIR:-/usr/local/var/lib/snapstream/state}"
+
+SERIES_DEFAULT="${SERIES_DEFAULT:-opt}"
+SERIES_LIST="${SERIES_LIST:-opt}"
+
+POLICY_DIR="${POLICY_DIR:-/usr/local/etc/snapstream/policy}"
+POLICY_FILE="${POLICY_FILE:-}"
+
+KEEP_MIN="${KEEP_MIN:-3}"
+
+LOCK_FILE="${LOCK_FILE:-/usr/local/var/lib/snapstream/retain.lock}"
+
+DRY_RUN="${DRY_RUN:-1}"
+
+CONFIG_DIR="/usr/local/etc/snapstream/config"
+
+KEEP_FILE_DEFAULT="${KEEP_FILE_DEFAULT:-}"
+
+now_epoch=$(date +%s)
+
+need_cmd(){ command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 1; }; }
+need_cmd btrfs
+
+if [ -n "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+  mkdir -p "$(dirname "$LOCK_FILE")"
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9 2>/dev/null; then
+    echo "snapstream-retain is already running (lock: $LOCK_FILE)"
+    exit 0
+  fi
+fi
+
+load_conf_if_exists(){ [ -f "$1" ] && . "$1"; }
+
+usage() {
+  cat <<EOF
+snapstream retain - apply retention policy for a snapshot series
+
+Usage:
+  snapstream retain [options]
+
+Options:
+  --series NAME      Snapshot series (default: \$SERIES or SERIES_DEFAULT)
+  --snap-dir PATH    Override snapshot directory for this run
+  --policy-file FILE Use specific policy file (skip auto selection)
+  --dry-run          Show planned deletions, do not delete
+  -h, --help         Show this help
+
+Environment:
+  DRY_RUN=0          Apply deletions (default is 1 = simulation)
+EOF
+  exit 0
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --series)
+        SERIES="$2"; shift 2 ;;
+      --snap-dir)
+        SNAP_DIR="$2"; shift 2 ;;
+      --policy-file)
+        POLICY_FILE="$2"; shift 2 ;;
+      --dry-run)
+        DRY_RUN=1; shift ;;
+      -h|--help)
+        usage ;;
+      *)
+        echo "Unknown argument: $1" >&2
+        usage ;;
+    esac
+  done
+}
+
+to_seconds() {
+  local v="$1"
+  [[ "$v" == "forever" ]] && { echo "forever"; return 0; }
+  local num unit
+  num="$(sed -E 's/([0-9]+).*/\1/' <<<"$v")"
+  unit="$(sed -E 's/[0-9]+(.*)/\1/' <<<"$v")"
+  case "$unit" in
+    s)    echo $(( num )) ;;
+    m)    echo $(( num*60 )) ;;
+    h)    echo $(( num*3600 )) ;;
+    d)    echo $(( num*86400 )) ;;
+    w)    echo $(( num*604800 )) ;;
+    mth)  echo $(( num*2629800 )) ;;
+    y)    echo $(( num*31557600 )) ;;
+    *)
+      echo "Invalid unit in '$v' (use s,m,h,d,w,mth,y or 'forever')" >&2
+      exit 1 ;;
+  esac
+}
+
+auto_select_policy_file() {
+  if [ -n "$POLICY_FILE" ]; then
+    return 0
+  fi
+
+  local series fs_uuid
+  series="$SERIES"
+
+  fs_uuid="$(btrfs filesystem show -f "$SNAP_DIR" 2>/dev/null | awk '/uuid:/{print $2; exit}')"
+
+  local cand=()
+  if [ -n "$fs_uuid" ]; then
+    cand+=("$POLICY_DIR/${fs_uuid}.${series}.policy")
+    cand+=("$POLICY_DIR/${fs_uuid}.policy")
+  fi
+  cand+=("$POLICY_DIR/${series}.policy")
+  cand+=("$POLICY_DIR/snapstream.policy")
+
+  for f in "${cand[@]}"; do
+    if [ -f "$f" ]; then
+      POLICY_FILE="$f"
+      break
+    fi
+  done
+
+  if [ -z "$POLICY_FILE" ]; then
+    echo "No policy file found for series=$series in $POLICY_DIR" >&2
+    exit 1
+  fi
+}
+
+INTERVALS=()
+WINDOWS=()
+
+parse_policy() {
+  auto_select_policy_file
+  [ -f "$POLICY_FILE" ] || { echo "Policy not found: $POLICY_FILE" >&2; exit 1; }
+
+  INTERVALS=()
+  WINDOWS=()
+
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="$(echo "$line" | xargs || true)"
+    [ -z "$line" ] && continue
+
+    unset EVERY FOR
+    eval "$line" || { echo "Parse error in policy: $line" >&2; exit 1; }
+
+    INTERVALS+=( "$(to_seconds "$EVERY")" )
+    WINDOWS+=(   "$(to_seconds "$FOR")"   )
+  done < "$POLICY_FILE"
+}
+
+declare -A KEEP_NAMES=() KEEP_UUIDS=()
+
+load_keep() {
+  local series="$SERIES"
+
+  local st
+  for st in "$STATE_DIR"/"${series}".*.last_common; do
+    [ -f "$st" ] || continue
+    unset PARENT_NAME LAST_SENT
+    . "$st" || true
+    [ -n "${PARENT_NAME:-}" ] && KEEP_NAMES["$PARENT_NAME"]=1
+    [ -n "${LAST_SENT:-}" ]   && KEEP_NAMES["$LAST_SENT"]=1
+  done
+
+  local kf="${KEEP_FILE:-$KEEP_FILE_DEFAULT}"
+  if [ -n "$kf" ] && [ -f "$kf" ]; then
+    while IFS= read -r line; do
+      line="${line%%#*}"
+      line="$(echo "$line" | xargs || true)"
+      [ -z "$line" ] && continue
+
+      set -- $line
+      if [ $# -eq 1 ]; then
+        KEEP_NAMES["$1"]=1
+      else
+        case "$1" in
+          name) KEEP_NAMES["$2"]=1 ;;
+          uuid) KEEP_UUIDS["$2"]=1 ;;
+          *)    KEEP_NAMES["$1"]=1 ;;
+        esac
+      fi
+    done < "$kf"
+  fi
+}
+
+subvol_meta() {
+  local p="$1" n="${1##*/}" out ct uuid ct_epoch
+  out="$(btrfs subvolume show "$p" 2>/dev/null || true)"
+  uuid="$(awk -F': *' '/^UUID:/{print $2; exit}' <<<"$out")"
+  ct="$(awk -F': *' '/^Creation time:/{print $2; exit}' <<<"$out")"
+  if [ -n "$ct" ]; then
+    ct_epoch="$(date -d "$ct" +%s 2>/dev/null || stat -c %Y "$p")"
+  else
+    ct_epoch="$(stat -c %Y "$p")"
+  fi
+  printf "%s\t%s\t%s\t%s\n" "$ct_epoch" "$uuid" "$n" "$p"
+}
+
+collect_snaps() {
+  mapfile -t lines < <(
+    for d in "$SNAP_DIR"/*; do
+      [ -d "$d" ] || continue
+      subvol_meta "$d"
+    done | sort -n
+  )
+
+  epochs=()
+  uuids=()
+  names=()
+  paths=()
+
+  local ln
+  for ln in "${lines[@]}"; do
+    IFS=$'\t' read -r e u n p <<<"$ln"
+    epochs+=("$e")
+    uuids+=("$u")
+    names+=("$n")
+    paths+=("$p")
+  done
+}
+
+nearest_index() {
+  local t="$1"
+  local lo=0 hi=$(( ${#epochs[@]} - 1 )) mid
+
+  (( hi >= 0 )) || { echo -1; return; }
+
+  while (( lo <= hi )); do
+    mid=$(( (lo + hi) / 2 ))
+    if (( epochs[mid] < t )); then
+      lo=$(( mid + 1 ))
+    else
+      hi=$(( mid - 1 ))
+    fi
+  done
+
+  if (( hi >= 0 )); then
+    echo "$hi"
+  else
+    echo "$lo"
+  fi
+}
+
+main() {
+  parse_args "$@"
+
+  load_conf_if_exists "$CONFIG_DIR/snapstream.conf"
+  load_conf_if_exists "$CONFIG_DIR/retain.conf"
+
+  if [ -z "${SERIES:-}" ]; then
+    if [ -n "${SERIES_DEFAULT:-}" ]; then
+      SERIES="$SERIES_DEFAULT"
+    else
+      SERIES="${SERIES_LIST%% *}"
+    fi
+  fi
+
+  load_conf_if_exists "$CONFIG_DIR/series-${SERIES}.conf"
+
+  if [ -z "${SNAP_DIR:-}" ]; then
+    if [ -n "${SNAP_DIR_LOCAL:-}" ]; then
+      SNAP_DIR="$SNAP_DIR_LOCAL"
+    else
+      SNAP_DIR="$TOP_MNT/$SNAP_ROOT/$SERIES"
+    fi
+  fi
+
+  [ -d "$SNAP_DIR" ] || { echo "SNAP_DIR not found: $SNAP_DIR" >&2; exit 1; }
+
+  parse_policy
+  load_keep
+  collect_snaps
+
+  local N="${#epochs[@]}"
+  (( N > 0 )) || { echo "No snapshots in $SNAP_DIR"; exit 0; }
+
+  local -a keep
+  keep=()
+  local i
+  for ((i=0;i<N;i++)); do
+    keep[i]=0
+  done
+
+  for ((i=0;i<N;i++)); do
+    if [[ -n "${KEEP_NAMES[${names[$i]}]+x}" || -n "${KEEP_UUIDS[${uuids[$i]}]+x}" ]]; then
+      keep[i]=1
+    fi
+  done
+
+  local r
+  for ((r=0;r<${#INTERVALS[@]};r++)); do
+    local I="${INTERVALS[$r]}" W="${WINDOWS[$r]}"
+    local start_time end_time
+
+    end_time="$now_epoch"
+    if [[ "$W" == "forever" ]]; then
+      start_time="${epochs[0]}"
+    else
+      start_time=$(( now_epoch - W ))
+      (( start_time < epochs[0] )) && start_time="${epochs[0]}"
+    fi
+
+    local anchor=$(( (end_time / I) * I ))
+    local g="$anchor"
+
+    while (( g >= start_time )); do
+      local idx
+      idx="$(nearest_index "$g")"
+      if (( idx >= 0 && idx < N )); then
+        keep[idx]=1
+      fi
+      g=$(( g - I ))
+    done
+  done
+
+  local kept_count=0
+  for ((i=0;i<N;i++)); do
+    (( kept_count += keep[i] ))
+  done
+
+  if (( kept_count < KEEP_MIN )); then
+    for ((i=0;i<N && kept_count<KEEP_MIN;i++)); do
+      if (( keep[i] == 0 )); then
+        keep[i]=1
+        (( kept_count++ ))
+      fi
+    done
+  fi
+
+  local kep=0 del=0
+  for ((i=0;i<N;i++)); do
+    if (( keep[i]==1 )); then
+      ((kep++))
+    else
+      ((del++))
+    fi
+  done
+
+  echo "SNAP_DIR: $SNAP_DIR"
+  echo "Series  : $SERIES"
+  echo "Policy  : $POLICY_FILE"
+  echo "Keep    : $kep"
+  echo "Delete  : $del"
+  echo
+
+  echo "Keeping:"
+  for ((i=0;i<N;i++)); do
+    if (( keep[i]==1 )); then
+      printf "  %s  %s\n" "$(date -d "@${epochs[$i]}" +'%F %T')" "${paths[$i]}"
+    fi
+  done
+  echo
+
+  echo "Deleting:"
+  for ((i=0;i<N;i++)); do
+    if (( keep[i]==0 )); then
+      printf "  %s  %s\n" "$(date -d "@${epochs[$i]}" +'%F %T')" "${paths[$i]}"
+    fi
+  done
+  echo
+
+  if [ "$DRY_RUN" = "0" ]; then
+    for ((i=0;i<N;i++)); do
+      if (( keep[i]==0 )); then
+        btrfs subvolume delete "${paths[$i]}"
+      fi
+    done
+  else
+    echo "(DRY-RUN) No subvolumes were deleted. Set DRY_RUN=0 to apply."
+  fi
+}
+
+main "$@"

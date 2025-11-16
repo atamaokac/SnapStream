@@ -1,0 +1,6 @@
+[Unit]
+Description=SnapStream retain (home)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/snapstream retain --series home

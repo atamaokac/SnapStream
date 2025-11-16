@@ -1,0 +1,7 @@
+# home series retention policy
+
+EVERY=1h   FOR=12h
+EVERY=1d   FOR=30d
+EVERY=1w   FOR=12w
+EVERY=1mth FOR=3y
+EVERY=1y   FOR=forever

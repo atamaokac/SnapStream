@@ -1,0 +1,249 @@
+.TH SNAPSTREAM 1 "2025-02" "snapstream" "User Commands"
+.SH NAME
+snapstream \- TimeMachine-like snapshot management and multi-destination btrfs backup system
+
+.SH SYNOPSIS
+.B snapstream
+.I command
+[options]
+
+.SH DESCRIPTION
+SnapStream is a unified snapshot and backup manager for btrfs, providing:
+.RS
+.IP \(bu 2
+Single linear snapshot timeline
+.IP \(bu 2
+TimeMachine-style multi-range retention (hourly/daily/weekly/monthly/yearly)
+.IP \(bu 2
+Incremental btrfs send/receive
+.IP \(bu 2
+Multiple independent backup destinations (USB, NAS, SSH)
+.IP \(bu 2
+Safety-conscious pruning with common-parent protection
+.RE
+
+SnapStream uses series-based configuration stored in
+.BR /usr/local/etc/snapstream/ .
+
+.SH COMMANDS
+
+.SS snapshot
+Create a new timestamped snapshot for a series.
+
+.PP
+Usage:
+.PP
+.EX
+snapstream snapshot --series SERIES
+.EE
+
+.PP
+Creates:
+.EX
+<SNAP_DIR_LOCAL>/<YYYY-MM-DDThhmmss>
+.EE
+
+.SS send
+Send snapshots to local or remote destinations using btrfs send/receive.
+
+.PP
+Usage:
+.PP
+.EX
+snapstream send --series SERIES [send-options]
+.EE
+
+.PP
+Options include:
+.RS
+.IP \(bu 2
+.B --backup-id ID
+: Unique identifier for a backup destination
+.IP \(bu 2
+.B --backup-mnt PATH
+: Mountpoint for local backup
+.IP \(bu 2
+.B --remote-host USER@HOST
+: SSH destination
+.IP \(bu 2
+.B --remote-recv-dir PATH
+: Directory where btrfs receive will run
+.RE
+
+.PP
+Uses incremental send based on last_common state stored in:
+.EX
+/usr/local/var/lib/snapstream/state/
+.EE
+
+.SS retain
+Apply retention policy and delete expired snapshots safely.
+
+.PP
+Usage:
+.EX
+snapstream retain --series SERIES
+.EE
+
+Retention rules are defined in:
+.EX
+/usr/local/etc/snapstream/policy/<series>.policy
+.EE
+
+SnapStream will never delete:
+.RS
+.IP \(bu 2
+manual keep (KEEP_FILE)
+.IP \(bu 2
+last_common snapshots
+.IP \(bu 2
+last_sent snapshots
+.RE
+
+.SS keep-list
+Show which snapshots will be kept or removed and the reason.
+
+.PP
+Usage:
+.EX
+snapstream keep-list --series SERIES
+.EE
+
+.PP
+Output includes:
+.RS
+.IP \(bu 2
+KEEP=yes/no
+.IP \(bu 2
+reasons: manual(name), manual(uuid), state:usb1(last), policy, etc.
+.RE
+
+.SS init
+Initialize global or per-series configuration.
+
+.PP
+Usage:
+.EX
+snapstream init
+snapstream init series SERIES SUBVOLUME
+.EE
+
+Creates:
+
+.EX
+/usr/local/etc/snapstream/config/series-<series>.conf
+/usr/local/etc/snapstream/keep/<series>.keep
+.EE
+
+.SH CONFIGURATION FILES
+
+All files live under:
+.EX
+/usr/local/etc/snapstream/
+.EE
+
+.SS snapstream.conf
+Global settings:
+
+.EX
+TOP_MNT=/mnt/btrfs
+SNAP_ROOT=@snapshots
+SERIES_LIST="opt home"
+SERIES_DEFAULT="opt"
+.EE
+
+.SS series-<series>.conf
+Series-specific settings:
+
+.EX
+SERIES="opt"
+SRC_SUBVOL="@opt"
+SNAP_DIR_LOCAL="/mnt/btrfs/@snapshots/opt"
+KEEP_FILE="/usr/local/etc/snapstream/keep/opt.keep"
+.EE
+
+.SS Retention policy
+Stored in:
+.EX
+policy/<series>.policy
+.EE
+
+Format:
+.EX
+EVERY=1h   FOR=24h
+EVERY=1d   FOR=14d
+EVERY=1w   FOR=8w
+EVERY=1mth FOR=2y
+EVERY=1y   FOR=forever
+.EE
+
+.SS send.conf
+SSH and send/receive settings.
+
+.EX
+SSH_CMD="ssh -oBatchMode=yes"
+REMOTE_RECV_DIR="/btrfs/backups"
+.EE
+
+.SH SNAPSHOT NAMING
+
+Snapshots are named using ISO8601:
+.EX
+YYYY-MM-DDThhmmss
+.EE
+
+Stored under:
+.EX
+$TOP_MNT/$SNAP_ROOT/$SERIES/
+.EE
+
+.SH STATE FILES
+
+Stored at:
+.EX
+/usr/local/var/lib/snapstream/state/
+.EE
+
+One file per destination:
+.EX
+opt.usb1.last_common
+opt.nas1.last_common
+.EE
+
+Used for incremental send.
+
+.SH EXAMPLES
+
+.SS Create snapshot
+.EX
+sudo snapstream snapshot --series opt
+.EE
+
+.SS Send to USB
+.EX
+sudo snapstream send --series opt --backup-id usb1 --backup-mnt /media/usb1
+.EE
+
+.SS Send to NAS (SSH)
+.EX
+sudo snapstream send --series opt \
+  --backup-id nas1 \
+  --remote-host backupuser@nas \
+  --remote-recv-dir /btrfs/backups/opt
+.EE
+
+.SS Retain
+.EX
+sudo snapstream retain --series opt
+.EE
+
+.SS Keep list
+.EX
+sudo snapstream keep-list --series opt
+.EE
+
+.SH AUTHOR
+SnapStream Project
+
+.SH LICENSE
+MIT License

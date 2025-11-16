@@ -1,0 +1,10 @@
+[Unit]
+Description=SnapStream send (home -> NAS)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/snapstream send \
+  --series home \
+  --backup-id nas1-home \
+  --remote-host backupuser@nas \
+  --remote-recv-dir /btrfs/backups/home

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# SnapStream - snapstream-init
+
+PREFIX="/usr/local"
+ETC_DIR="$PREFIX/etc/snapstream"
+CONFIG_DIR="$ETC_DIR/config"
+POLICY_DIR="$ETC_DIR/policy"
+KEEP_DIR="$ETC_DIR/keep"
+STATE_DIR="$PREFIX/var/lib/snapstream/state"
+
+log(){ printf '%s [snapstream-init] %s\n' "$(date +'%F %T')" "$*"; }
+
+usage() {
+  cat <<EOF
+snapstream init - initialize SnapStream directories and config
+
+Usage:
+  snapstream init                # base initialization
+  snapstream init series NAME SRC_SUBVOL
+
+Examples:
+  snapstream init
+  snapstream init series opt @opt
+EOF
+  exit 0
+}
+
+ensure_dir() {
+  local d="$1"
+  if [ ! -d "$d" ]; then
+    log "Creating directory: $d"
+    mkdir -p "$d"
+  fi
+}
+
+create_file_if_missing() {
+  local file="$1" content="$2"
+  if [ -f "$file" ]; then
+    log "Exists: $file (skipped)"
+  else
+    log "Writing: $file"
+    printf "%s" "$content" > "$file"
+  fi
+}
+
+create_file_new_if_exist() {
+  local file="$1" content="$2"
+  if [ -f "$file" ]; then
+    log "Exists: $file -> creating $file.new"
+    printf "%s" "$content" > "${file}.new"
+  else
+    log "Writing: $file"
+    printf "%s" "$content" > "$file"
+  fi
+}
+
+init_base() {
+  log "Initializing SnapStream base directories..."
+
+  ensure_dir "$ETC_DIR"
+  ensure_dir "$CONFIG_DIR"
+  ensure_dir "$POLICY_DIR"
+  ensure_dir "$KEEP_DIR"
+  ensure_dir "$STATE_DIR"
+
+  local snapconf="$CONFIG_DIR/snapstream.conf"
+  create_file_new_if_exist "$snapconf" \
+"# SnapStream global configuration
+TOP_MNT=\"/mnt/btrfs\"
+SNAP_ROOT=\"@snapshots\"
+
+SERIES_LIST=\"opt\"
+SERIES_DEFAULT=\"opt\"
+"
+
+  local pol="$POLICY_DIR/snapstream.policy"
+  create_file_if_missing "$pol" \
+"# SnapStream default retention policy
+# EVERY=<interval> FOR=<window>
+# Units: s,m,h,d,w,mth,y or 'forever'
+
+EVERY=1h   FOR=24h
+EVERY=1d   FOR=14d
+EVERY=1w   FOR=8w
+EVERY=1mth FOR=2y
+EVERY=1y   FOR=forever
+"
+
+  log "Base initialization completed."
+}
+
+init_series() {
+  local series="$1"
+  local src_subvol="$2"
+
+  [ -n "$series" ] || { echo "ERROR: series name missing" >&2; exit 1; }
+  [ -n "$src_subvol" ] || { echo "ERROR: SRC_SUBVOL missing" >&2; exit 1; }
+
+  local conf="$CONFIG_DIR/series-${series}.conf"
+  local keepf="$KEEP_DIR/${series}.keep"
+  local snapdir="/mnt/btrfs/@snapshots/${series}"
+
+  log "Initializing series: $series"
+
+  create_file_new_if_exist "$conf" \
+"# series-${series}.conf
+SERIES=\"${series}\"
+SRC_SUBVOL=\"${src_subvol}\"
+SNAP_DIR_LOCAL=\"${snapdir}\"
+KEEP_FILE=\"${keepf}\"
+# (Optional) custom policy: POLICY_FILE=\"/usr/local/etc/snapstream/policy/${series}.policy\"
+"
+
+  if [ ! -f "$keepf" ]; then
+    log "Creating keep file: $keepf"
+    touch "$keepf"
+  fi
+
+  log "Series '$series' initialized."
+}
+
+main() {
+  case "$1" in
+    ""|-h|--help)
+      usage ;;
+    series)
+      shift
+      init_series "$@"
+      ;;
+    *)
+      init_base ;;
+  esac
+}
+
+main "$@"
