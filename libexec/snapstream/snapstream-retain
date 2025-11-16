@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
-
 # SnapStream - snapstream-retain
+#
+# Apply retention policy to a snapshot series and delete old snapshots safely.
+#
+# ログ制御:
+#   DEBUG=1                  → すべてのログを出す（優先）
+#   SNAPSTREAM_LOG_LEVEL=0/1/2
+#   --quiet / --verbose / --debug はあくまで補助
+#
+# 注意:
+#   デフォルト DRY_RUN=1 （実際には削除しない）
+
+set -Eeuo pipefail
 
 TOP_MNT="${TOP_MNT:-/mnt/btrfs}"
 SNAP_ROOT="${SNAP_ROOT:-@snapshots}"
@@ -17,25 +27,33 @@ KEEP_MIN="${KEEP_MIN:-3}"
 
 LOCK_FILE="${LOCK_FILE:-/usr/local/var/lib/snapstream/retain.lock}"
 
-DRY_RUN="${DRY_RUN:-1}"
+DRY_RUN="${DRY_RUN:-1}"   # retain はデフォルト DRY-RUN
 
 CONFIG_DIR="/usr/local/etc/snapstream/config"
 
 KEEP_FILE_DEFAULT="${KEEP_FILE_DEFAULT:-}"
 
-now_epoch=$(date +%s)
+# ---- ログレベル ----
+DEBUG="${DEBUG:-0}"                         # DEBUG=1 なら必ずログ
+LOG_LEVEL="${SNAPSTREAM_LOG_LEVEL:-0}"      # 0=静か,1=info,2=debug
+
+log_info() {
+  # DEBUG=1 なら無条件で info ログを出す
+  if [ "$DEBUG" = "1" ] || [ "$LOG_LEVEL" -ge 1 ]; then
+    printf '%s [snapstream-retain] %s\n' "$(date +'%F %T')" "$*"
+  fi
+}
+
+log_debug() {
+  # DEBUG=1 なら無条件で debug ログを出す
+  if [ "$DEBUG" = "1" ] || [ "$LOG_LEVEL" -ge 2 ]; then
+    printf '%s [snapstream-retain] %s\n' "$(date +'%F %T')" "$*"
+  fi
+}
+
+log() { log_info "$@"; }
 
 need_cmd(){ command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 1; }; }
-need_cmd btrfs
-
-if [ -n "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
-  mkdir -p "$(dirname "$LOCK_FILE")"
-  exec 9>"$LOCK_FILE"
-  if ! flock -n 9 2>/dev/null; then
-    echo "snapstream-retain is already running (lock: $LOCK_FILE)"
-    exit 0
-  fi
-fi
 
 load_conf_if_exists() {
   if [ -f "$1" ]; then
@@ -53,14 +71,19 @@ Usage:
   snapstream retain [options]
 
 Options:
-  --series NAME      Snapshot series (default: \$SERIES or SERIES_DEFAULT)
+  --series NAME      Snapshot series (default: SERIES_DEFAULT)
   --snap-dir PATH    Override snapshot directory for this run
   --policy-file FILE Use specific policy file (skip auto selection)
-  --dry-run          Show planned deletions, do not delete
+  --dry-run          Show planned deletions, do not delete (default)
+  --quiet            Suppress informational logs (errors only)
+  --verbose          Show normal informational logs
+  --debug            Verbose logs and bash tracing
   -h, --help         Show this help
 
 Environment:
-  DRY_RUN=0          Apply deletions (default is 1 = simulation)
+  DRY_RUN=0/1             Default is 1 (simulation)
+  SNAPSTREAM_LOG_LEVEL=0/1/2
+  DEBUG=1                 Always enable logs + bash tracing
 EOF
   exit 0
 }
@@ -76,6 +99,14 @@ parse_args() {
         POLICY_FILE="$2"; shift 2 ;;
       --dry-run)
         DRY_RUN=1; shift ;;
+      --quiet)
+        LOG_LEVEL=0; shift ;;
+      --verbose)
+        LOG_LEVEL=1; shift ;;
+      --debug)
+        DEBUG=1
+        LOG_LEVEL=2
+        shift ;;
       -h|--help)
         usage ;;
       *)
@@ -110,9 +141,7 @@ auto_select_policy_file() {
     return 0
   fi
 
-  local series fs_uuid
-  series="$SERIES"
-
+  local series="$SERIES" fs_uuid
   fs_uuid="$(btrfs filesystem show -f "$SNAP_DIR" 2>/dev/null | awk '/uuid:/{print $2; exit}')"
 
   local cand=()
@@ -157,6 +186,8 @@ parse_policy() {
     INTERVALS+=( "$(to_seconds "$EVERY")" )
     WINDOWS+=(   "$(to_seconds "$FOR")"   )
   done < "$POLICY_FILE"
+
+  log_debug "Loaded policy: $POLICY_FILE (rules=${#INTERVALS[@]})"
 }
 
 declare -A KEEP_NAMES=() KEEP_UUIDS=()
@@ -164,7 +195,7 @@ declare -A KEEP_NAMES=() KEEP_UUIDS=()
 load_keep() {
   local series="$SERIES"
 
-  local st
+  local st PARENT_NAME LAST_SENT
   for st in "$STATE_DIR"/"${series}".*.last_common; do
     [ -f "$st" ] || continue
     unset PARENT_NAME LAST_SENT
@@ -255,6 +286,22 @@ nearest_index() {
 main() {
   parse_args "$@"
 
+  if [ "$DEBUG" = "1" ]; then
+    set -x
+    log_debug "DEBUG mode enabled"
+  fi
+
+  need_cmd btrfs
+
+  if [ -n "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$LOCK_FILE")"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9 2>/dev/null; then
+      log_info "snapstream-retain is already running (lock: $LOCK_FILE)"
+      exit 0
+    fi
+  fi
+
   load_conf_if_exists "$CONFIG_DIR/snapstream.conf"
   load_conf_if_exists "$CONFIG_DIR/retain.conf"
 
@@ -278,12 +325,19 @@ main() {
 
   [ -d "$SNAP_DIR" ] || { echo "SNAP_DIR not found: $SNAP_DIR" >&2; exit 1; }
 
+  now_epoch=$(date +%s)
+
   parse_policy
   load_keep
   collect_snaps
 
   local N="${#epochs[@]}"
-  (( N > 0 )) || { echo "No snapshots in $SNAP_DIR"; exit 0; }
+  (( N > 0 )) || { log_info "No snapshots in $SNAP_DIR"; exit 0; }
+
+  log_info "=== snapstream-retain start ==="
+  log_info "Series   : $SERIES"
+  log_info "SNAP_DIR : $SNAP_DIR"
+  log_info "Policy   : $POLICY_FILE"
 
   local -a keep
   keep=()
@@ -347,6 +401,10 @@ main() {
     fi
   done
 
+  log_info "Keep    : $kep"
+  log_info "Delete  : $del"
+
+  # ↓ ここから下は、人間向けレポートとして常に表示
   echo "SNAP_DIR: $SNAP_DIR"
   echo "Series  : $SERIES"
   echo "Policy  : $POLICY_FILE"
@@ -371,14 +429,19 @@ main() {
   echo
 
   if [ "$DRY_RUN" = "0" ]; then
+    log_info "Applying deletions..."
     for ((i=0;i<N;i++)); do
       if (( keep[i]==0 )); then
+        log_info "Deleting: ${paths[$i]}"
         btrfs subvolume delete "${paths[$i]}"
       fi
     done
+    log_info "Retention apply completed."
   else
-    echo "(DRY-RUN) No subvolumes were deleted. Set DRY_RUN=0 to apply."
+    log_info "(DRY-RUN) No subvolumes were deleted. Set DRY_RUN=0 or omit --dry-run to apply."
   fi
+
+  log_info "=== snapstream-retain end ==="
 }
 
 main "$@"
