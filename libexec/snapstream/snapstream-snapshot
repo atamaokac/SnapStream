@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
+# SnapStream - snapstream-snapshot (debug-friendly version)
 
-# SnapStream - snapstream-snapshot
+set -Eeuo pipefail
 
 TOP_MNT="${TOP_MNT:-/mnt/btrfs}"
 SNAP_ROOT="${SNAP_ROOT:-@snapshots}"
@@ -12,10 +12,17 @@ SERIES_LIST="${SERIES_LIST:-opt}"
 CONFIG_DIR="/usr/local/etc/snapstream/config"
 
 DRY_RUN="${DRY_RUN:-0}"
+DEBUG="${DEBUG:-0}"
 
 log(){ printf '%s [snapstream-snapshot] %s\n' "$(date +'%F %T')" "$*"; }
 need_cmd(){ command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 1; }; }
-load_conf_if_exists(){ [ -f "$1" ] && . "$1"; }
+load_conf_if_exists() {
+  if [ -f "$1" ]; then
+    set +u
+    . "$1"
+    set -u
+  fi
+}
 
 usage() {
   cat <<EOF
@@ -30,10 +37,12 @@ Options:
   --src-subvol PATH   Override source subvolume (relative or absolute)
   --snap-dir DIR      Override snapshot directory
   --dry-run           Show planned actions, do not create snapshot
+  --debug             Enable bash tracing (set -x)
   -h, --help          Show this help
 
 Environment:
   DRY_RUN=1           Enable dry-run mode (no actual snapshot)
+  DEBUG=1             Enable bash tracing (set -x)
 EOF
   exit 0
 }
@@ -51,6 +60,8 @@ parse_args() {
         SNAP_DIR_OVERRIDE="$2"; shift 2 ;;
       --dry-run)
         DRY_RUN=1; shift ;;
+      --debug)
+        DEBUG=1; shift ;;
       -h|--help)
         usage ;;
       *)
@@ -61,13 +72,26 @@ parse_args() {
 }
 
 main() {
+  if [ "$DEBUG" = "1" ]; then
+    # bash トレースを有効化
+    set -x
+    log "DEBUG mode enabled"
+  fi
+
+  log "=== snapstream-snapshot start ==="
+  log "Initial TOP_MNT=$TOP_MNT SNAP_ROOT=$SNAP_ROOT"
+
   need_cmd btrfs
   need_cmd date
 
   parse_args "$@"
 
+  log "After parse_args: SERIES=${SERIES:-<unset>} SNAP_NAME=${SNAP_NAME:-<auto>} DRY_RUN=$DRY_RUN"
+
   load_conf_if_exists "$CONFIG_DIR/snapstream.conf"
   load_conf_if_exists "$CONFIG_DIR/snapshot.conf"
+
+  log "After config: TOP_MNT=$TOP_MNT SNAP_ROOT=$SNAP_ROOT SERIES_LIST=$SERIES_LIST SERIES_DEFAULT=$SERIES_DEFAULT"
 
   if [ -z "${SERIES:-}" ]; then
     if [ -n "${SERIES_DEFAULT:-}" ]; then
@@ -78,6 +102,8 @@ main() {
   fi
 
   load_conf_if_exists "$CONFIG_DIR/series-${SERIES}.conf"
+
+  log "After series-conf: SRC_SUBVOL=${SRC_SUBVOL:-<unset>} SNAP_DIR_LOCAL=${SNAP_DIR_LOCAL:-<unset>} SERIES=$SERIES"
 
   if [ -n "${SRC_SUBVOL_OVERRIDE:-}" ]; then
     SRC_SUBVOL="$SRC_SUBVOL_OVERRIDE"
@@ -109,31 +135,41 @@ main() {
 
   DEST_PATH="$SNAP_DIR/$SNAP_NAME"
 
+  log "Resolved: SRC_PATH=$SRC_PATH SNAP_DIR=$SNAP_DIR DEST_PATH=$DEST_PATH"
+
   if [ ! -d "$SRC_PATH" ]; then
+    log "ERROR: Source subvolume not found: $SRC_PATH"
     echo "Source subvolume not found: $SRC_PATH" >&2
     exit 1
   fi
 
+  mkdir -p "$SNAP_DIR"
+
   if [ -e "$DEST_PATH" ]; then
+    log "ERROR: Snapshot already exists: $DEST_PATH"
     echo "Snapshot already exists: $DEST_PATH" >&2
     exit 1
   fi
-
-  mkdir -p "$SNAP_DIR"
 
   log "Series   : $SERIES"
   log "Src sub  : $SRC_PATH"
   log "Snap dir : $SNAP_DIR"
   log "Name     : $SNAP_NAME"
   log "Dest     : $DEST_PATH"
+
   if [ "$DRY_RUN" = "1" ]; then
     log "DRY-RUN: btrfs subvolume snapshot -r '$SRC_PATH' '$DEST_PATH'"
+    log "=== snapstream-snapshot end (dry-run) ==="
     exit 0
   fi
 
   log "Creating read-only snapshot..."
-  btrfs subvolume snapshot -r "$SRC_PATH" "$DEST_PATH"
+  if ! btrfs subvolume snapshot -r "$SRC_PATH" "$DEST_PATH"; then
+    log "ERROR: btrfs subvolume snapshot failed"
+    exit 1
+  fi
   log "Snapshot created: $DEST_PATH"
+  log "=== snapstream-snapshot end (success) ==="
 }
 
 main "$@"

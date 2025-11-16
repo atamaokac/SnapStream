@@ -28,7 +28,13 @@ CONFIG_DIR="/usr/local/etc/snapstream/config"
 log(){ printf '%s [snapstream-send] %s\n' "$(date +'%F %T')" "$*"; }
 run(){ if [ "${DRY_RUN:-0}" = "1" ]; then echo "DRY: $*"; else eval "$@"; fi; }
 need_cmd(){ command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 1; }; }
-load_conf_if_exists(){ [ -f "$1" ] && . "$1"; }
+load_conf_if_exists() {
+  if [ -f "$1" ]; then
+    set +u
+    . "$1"
+    set -u
+  fi
+}
 
 usage() {
   cat <<EOF

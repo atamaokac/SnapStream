@@ -37,7 +37,13 @@ if [ -n "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
   fi
 fi
 
-load_conf_if_exists(){ [ -f "$1" ] && . "$1"; }
+load_conf_if_exists() {
+  if [ -f "$1" ]; then
+    set +u
+    . "$1"
+    set -u
+  fi
+}
 
 usage() {
   cat <<EOF

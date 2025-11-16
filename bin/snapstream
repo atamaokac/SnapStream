@@ -3,6 +3,8 @@
 set -Eeuo pipefail
 
 PROGNAME="${0##*/}"
+
+# インストールプレフィックス。通常 /usr/local
 PREFIX="${PREFIX:-/usr/local}"
 LIBEXEC="${LIBEXEC_DIR:-$PREFIX/libexec/snapstream}"
 
@@ -28,20 +30,21 @@ version() {
   exit 0
 }
 
-cmd="${1:-}"
+cmd="${1:-}"    # 引数なしでも安全
 [ -z "$cmd" ] && usage
-shift || true
+shift || true   # 引数なしでもOK
 
 case "$cmd" in
-  snapshot) exec "$LIBEXEC/snapstream-snapshot" "$@" ;;
-  send)     exec "$LIBEXEC/snapstream-send" "$@" ;;
-  retain)   exec "$LIBEXEC/snapstream-retain" "$@" ;;
+  snapshot)  exec "$LIBEXEC/snapstream-snapshot" "$@" ;;
+  send)      exec "$LIBEXEC/snapstream-send" "$@" ;;
+  retain)    exec "$LIBEXEC/snapstream-retain" "$@" ;;
   keep-list) exec "$LIBEXEC/snapstream-keep-list" "$@" ;;
-  init)     exec "$LIBEXEC/snapstream-init" "$@" ;;
-  version|-v|--version) version ;;
-  -h|--help|help) usage ;;
+  init)      exec "$LIBEXEC/snapstream-init" "$@" ;;
+  version|-v|--version)
+    version ;;
+  -h|--help|help)
+    usage ;;
   *)
     echo "Unknown subcommand: $cmd" >&2
-    usage
-    ;;
+    usage ;;
 esac

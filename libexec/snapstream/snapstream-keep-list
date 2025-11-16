@@ -17,7 +17,13 @@ KEEP_FILE_DEFAULT="${KEEP_FILE_DEFAULT:-}"
 need_cmd(){ command -v "$1" >/dev/null 2>&1 || { echo "Missing command: $1" >&2; exit 1; }; }
 need_cmd btrfs
 
-load_conf_if_exists(){ [ -f "$1" ] && . "$1"; }
+load_conf_if_exists() {
+  if [ -f "$1" ]; then
+    set +u
+    . "$1"
+    set -u
+  fi
+}
 
 usage() {
   cat <<EOF
