@@ -3,8 +3,8 @@
 set -Eeuo pipefail
 
 PROGNAME="${0##*/}"
-BASE_DIR="$(dirname "$(readlink -f "$0")")/.."
-LIBEXEC="$BASE_DIR/libexec/snapstream"
+PREFIX="${PREFIX:-/usr/local}"
+LIBEXEC="${LIBEXEC_DIR:-$PREFIX/libexec/snapstream}"
 
 usage() {
   cat <<EOF
